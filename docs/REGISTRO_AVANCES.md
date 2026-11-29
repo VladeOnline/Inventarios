@@ -436,3 +436,25 @@ Esta organizacion se usa solo mientras se recibe el WBS formal. No reemplaza el 
 - Horas reales informadas por el usuario: Pendiente de informar.
 - Resumen redactado en pasado, listo para bitacora:
   - Se reviso el anteproyecto del proyecto, el prompt de trabajo y el estado real del repositorio. Se comprobo que ya existia una base tecnica inicial con frontend en React/Vite/Tailwind CSS, backend en Node.js/Express, Prisma preparado para MySQL, Swagger, Postman y una prueba tecnica de salud. Tambien se verifico que todavia no habia modulos funcionales de negocio implementados. Se creo el archivo `docs/REGISTRO_AVANCES.md` para registrar los avances de la practica y apoyar la preparacion de bitacoras. Las comprobaciones tecnicas del backend, Prisma, compilacion del frontend y lint se ejecutaron correctamente despues de repetirlas fuera del sandbox por restricciones del entorno.
+
+## Avance del backend en desarrollo-completo
+
+- API con autenticacion para una sola cuenta administradora; el cambio de contrasena invalida tokens existentes. El usuario confirmo que el sistema sera de uso individual.
+- Consultas, altas y edicion de categorias, proveedores y productos; desactivacion logica de proveedores y productos.
+- Entradas y salidas transaccionales, control de saldo no negativo, historial y reintentos con identificador unico.
+- Filtros de productos y movimientos, informes de inventario y categorias, y asistente basico por reglas conectado a datos reales.
+- Documentacion Swagger ampliada. Verificaciones: `npm test`, `npx prisma validate` y `npm run test:integration` contra MySQL de pruebas. La prueba de integracion elimina sus registros temporales.
+- Pendiente: validar reglas con el cliente, completar seguridad y despliegue, conectar interfaz, PWA y sincronizacion, asistente de IA externo y pruebas de aceptacion. El asistente por reglas actual requiere conexion al backend. La utilidad calculada es potencial sobre inventario actual, no utilidad real de ventas.
+
+## Inventario por ubicacion y archivo del cliente
+
+- Se reviso la hoja de inventario recibida: producto, presentacion, Casa, Orotina, Cooparroz, total, inventario anterior y diferencia denominada Facturar. El usuario aclaro que esta diferencia representa unidades vendidas. Se observaron valores negativos y anteriores vacios que requieren revision; no se importaron datos ni se genero facturacion.
+- Se implementaron ubicaciones configurables, saldos por producto y ubicacion, movimientos asociados a una ubicacion y un total general. La migracion conserva los saldos y movimientos previos bajo Sin asignar si existieran; en la base local de pruebas no habia productos ni movimientos al aplicarla.
+- Se agregaron sincronizacion por lotes con reintentos y exportacion CSV por ubicacion. La cola offline en el navegador, reglas de factura y adaptacion del frontend siguen pendientes.
+- Verificacion: prueba de integracion MySQL con dos ubicaciones, validacion de saldos y conflictos; prueba de sincronizacion y CSV; pruebas unitarias y comparacion de esquema sin diferencias.
+
+## Excel y conteos fisicos
+
+- Se acordo con el usuario conservar los conteos y compararlos. Se eligio no alterar existencias automaticamente al guardar un conteo fisico; el ajuste confirmado queda pendiente. El backend guarda cantidades por producto y ubicacion, incluso ceros, como registro inmutable y evita duplicados por reintento.
+- Se implemento descarga XLSX con inventario actual y hojas de conteos, comparacion, productos, movimientos, proveedores, categorias y ubicaciones. Las diferencias de conteo no se tratan como ventas automaticas, ya que tambien pueden incluir entradas y ajustes.
+- Se probaron dos conteos, sus reintentos, la conservacion de existencias y la lectura del archivo Excel generado. La interfaz de captura y descarga y la validacion del flujo con el propietario aun estan pendientes.

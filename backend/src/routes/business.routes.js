@@ -1,7 +1,8 @@
 const express = require('express');
 const { Prisma } = require('@prisma/client');
 const db = require('../db');
-const { verifyPassword, signToken, verifyToken } = require('../auth');
+const { createInventoryWorkbook } = require('../reports/inventory-workbook');
+const { hashPassword, verifyPassword, signToken, verifyToken, tokenMatchesPassword } = require('../auth');
 const router = express.Router();
 const fail = (status, message) => Object.assign(new Error(message), { statusCode: status });
 const required = (value, name, max = 191) => {
@@ -15,64 +16,268 @@ const amount = (value, name, scale = 2) => {
   if (!new RegExp(`^\\d{1,${14-scale}}(?:\\.\\d{1,${scale}})?$`).test(text)) throw fail(400, `${name} debe ser un numero no negativo valido.`);
   return text;
 };
-const publicUser = user => ({ id: user.id, name: user.name, email: user.email, role: user.role });
+const bool = (value, name) => { if (typeof value !== 'boolean') throw fail(400, `${name} debe ser verdadero o falso.`); return value; };
+const email = value => { const result = required(value, 'Correo').toLowerCase(); if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(result)) throw fail(400, 'Correo invalido.'); return result; };
+const password = value => { if (typeof value !== 'string' || value.length < 12 || value.length > 200) throw fail(400, 'La contrasena debe tener entre 12 y 200 caracteres.'); return value; };
+const publicUser = user => ({ id: user.id, name: user.name, email: user.email, role: user.role, active: user.active, createdAt: user.createdAt });
+const exists = async (model, key) => { const record = await model.findUnique({ where: { id: id(key) } }); if (!record) throw fail(404, 'Registro no encontrado.'); return record; };
+const partial = (source, fields) => {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) throw fail(400, 'Se requiere un objeto JSON.');
+  const data = {};
+  for (const [field, validate] of Object.entries(fields)) if (Object.hasOwn(source, field)) data[field] = validate(source[field]);
+  if (!Object.keys(data).length) throw fail(400, 'No se proporcionaron campos validos.');
+  return data;
+};
+const productFields = {
+  code: v => required(v, 'Codigo', 100), name: v => required(v, 'Nombre'), unit: v => required(v, 'Unidad', 50),
+  categoryId: id, supplierId: v => v === null || v === '' ? null : id(v),
+  cost: v => amount(v, 'Costo'), price: v => amount(v, 'Precio'), minimum: v => amount(v, 'Minimo', 3), active: v => bool(v, 'Activo'),
+};
+const supplierFields = { name: v => required(v, 'Nombre'), contact: v => optional(v, 'Contacto'), phone: v => optional(v, 'Telefono', 60), email: v => v == null || v === '' ? null : email(v), notes: v => optional(v, 'Notas', 5000), active: v => bool(v, 'Activo') };
+const productInclude = { category: true, supplier: true, stocks: { include: { location: true }, orderBy: { locationId: 'asc' } } };
+const withStatus = p => ({ ...p, status: p.stock.isZero() ? 'empty' : p.stock.lte(p.minimum) ? 'low' : 'available' });
 
-router.post('/auth/login', async (req, res) => {
-  const email = required(req.body.email, 'Correo').toLowerCase();
-  const password = required(req.body.password, 'Contrasena', 200);
-  const user = await db.user.findUnique({ where: { email } });
-  if (!user || !user.active || !(await verifyPassword(password, user.passwordHash))) throw fail(401, 'Credenciales invalidas.');
+// Limite local de intentos; en despliegues con multiples instancias debe usarse un almacen compartido.
+const loginAttempts = new Map();
+function loginLimit(req, res, next) {
+  const now = Date.now();
+  for (const [key, entry] of loginAttempts) if (entry.until <= now) loginAttempts.delete(key);
+  const key = req.ip;
+  const entry = loginAttempts.get(key) || { count: 0, until: now + 15 * 60 * 1000 };
+  if (entry.count >= 20) return next(fail(429, 'Demasiados intentos. Intentalo de nuevo mas tarde.'));
+  entry.count++;
+  loginAttempts.set(key, entry);
+  next();
+}
+router.post('/auth/login', loginLimit, async (req, res) => {
+  const address = email(req.body?.email);
+  const pass = typeof req.body?.password === 'string' && req.body.password.length <= 200 ? req.body.password : '';
+  const user = await db.user.findUnique({ where: { email: address } });
+  if (!user || !user.active || user.role !== 'ADMIN' || !(await verifyPassword(pass, user.passwordHash))) throw fail(401, 'Credenciales invalidas.');
+  loginAttempts.delete(req.ip);
   res.json({ token: signToken(user), user: publicUser(user) });
 });
 router.use(async (req, res, next) => {
-  try {
-    const match = /^Bearer (.+)$/.exec(req.get('authorization') || '');
-    if (!match) throw new Error('missing');
-    const user = await db.user.findUnique({ where: { id: verifyToken(match[1]) } });
-    if (!user?.active) throw new Error('inactive');
-    req.user = user;
-    next();
-  } catch { next(fail(401, 'Sesion invalida o vencida.')); }
+  const match = /^Bearer (.+)$/.exec(req.get('authorization') || '');
+  let userId;
+  try { if (!match) throw new Error(); userId = verifyToken(match[1]); } catch { return next(fail(401, 'Sesion invalida o vencida.')); }
+  const user = await db.user.findUnique({ where: { id: userId } });
+  if (!user?.active || user.role !== 'ADMIN' || !tokenMatchesPassword(match[1], user)) return next(fail(401, 'Sesion invalida o vencida.'));
+  req.user = user;
+  next();
 });
 router.get('/auth/me', (req, res) => res.json(publicUser(req.user)));
+router.post('/auth/change-password', async (req, res) => {
+  if (typeof req.body?.currentPassword !== 'string' || !(await verifyPassword(req.body.currentPassword, req.user.passwordHash))) throw fail(401, 'Contrasena actual incorrecta.');
+  await db.user.update({ where: { id: req.user.id }, data: { passwordHash: await hashPassword(password(req.body.newPassword)) } });
+  res.json({ message: 'Contrasena actualizada.' });
+});
+router.get('/locations', async (req, res) => res.json(await db.location.findMany({ orderBy: { name: 'asc' } })));
+router.post('/locations', async (req, res) => res.status(201).json(await db.location.create({ data: { name: required(req.body?.name, 'Nombre') } })));
+router.patch('/locations/:id', async (req, res) => {
+  const location = await exists(db.location, req.params.id);
+  const data = partial(req.body, { name: v => required(v, 'Nombre'), active: v => bool(v, 'Activo') });
+  if (data.active === false) {
+    // Refuse to hide stock in a disabled location.
+    const result = await db.$transaction(async tx => {
+      const locked = await tx.$queryRaw`SELECT id FROM Location WHERE id = ${location.id} FOR UPDATE`;
+      if (!locked.length) throw fail(404, 'Ubicacion no encontrada.');
+      if (await tx.productStock.count({ where: { locationId: location.id, quantity: { not: 0 } } })) throw fail(409, 'La ubicacion tiene existencias; no se puede desactivar.');
+      return tx.location.update({ where: { id: location.id }, data });
+    });
+    return res.json(result);
+  }
+  res.json(await db.location.update({ where: { id: location.id }, data }));
+});
 router.get('/categories', async (req, res) => res.json(await db.category.findMany({ orderBy: { name: 'asc' } })));
-router.post('/categories', async (req, res) => res.status(201).json(await db.category.create({ data: { name: required(req.body.name, 'Nombre') } })));
+router.post('/categories', async (req, res) => res.status(201).json(await db.category.create({ data: { name: required(req.body?.name, 'Nombre') } })));
+router.patch('/categories/:id', async (req, res) => { const item = await exists(db.category, req.params.id); res.json(await db.category.update({ where: { id: item.id }, data: partial(req.body, { name: v => required(v, 'Nombre') }) })); });
 router.get('/suppliers', async (req, res) => res.json(await db.supplier.findMany({ orderBy: { name: 'asc' } })));
 router.post('/suppliers', async (req, res) => {
-  const data = { name: required(req.body.name, 'Nombre'), contact: optional(req.body.contact, 'Contacto'), phone: optional(req.body.phone, 'Telefono', 60), email: optional(req.body.email, 'Correo'), notes: optional(req.body.notes, 'Notas', 5000) };
+  const data = partial(req.body, supplierFields); data.name = required(req.body?.name, 'Nombre'); delete data.active;
   res.status(201).json(await db.supplier.create({ data }));
 });
+router.patch('/suppliers/:id', async (req, res) => { const item = await exists(db.supplier, req.params.id); res.json(await db.supplier.update({ where: { id: item.id }, data: partial(req.body, supplierFields) })); });
 router.get('/products', async (req, res) => {
-  const products = await db.product.findMany({ include: { category: true, supplier: true }, orderBy: { name: 'asc' } });
-  res.json(products.map(p => ({ ...p, status: Number(p.stock) === 0 ? 'empty' : Number(p.stock) <= Number(p.minimum) ? 'low' : 'available' })));
+  const where = {};
+  if (req.query.search) { const q = required(req.query.search, 'Busqueda'); where.OR = [{ name: { contains: q } }, { code: { contains: q } }]; }
+  if (req.query.categoryId) where.categoryId = id(req.query.categoryId);
+  if (req.query.locationId) where.stocks = { some: { locationId: id(req.query.locationId), quantity: { gt: 0 } } };
+  if (req.query.active !== undefined) { if (!['true', 'false'].includes(req.query.active)) throw fail(400, 'Filtro activo invalido.'); where.active = req.query.active === 'true'; }
+  let products = (await db.product.findMany({ where, include: productInclude, orderBy: { name: 'asc' } })).map(withStatus);
+  if (req.query.status) { if (!['available', 'low', 'empty'].includes(req.query.status)) throw fail(400, 'Estado invalido.'); products = products.filter(p => p.status === req.query.status); }
+  res.json(products);
 });
+router.get('/products/:id', async (req, res) => { const product = await db.product.findUnique({ where: { id: id(req.params.id) }, include: productInclude }); if (!product) throw fail(404, 'Producto no encontrado.'); res.json(withStatus(product)); });
 router.post('/products', async (req, res) => {
-  const data = { code: required(req.body.code, 'Codigo', 100), name: required(req.body.name, 'Nombre'), unit: required(req.body.unit, 'Unidad', 50), categoryId: id(req.body.categoryId), supplierId: req.body.supplierId ? id(req.body.supplierId) : null, cost: amount(req.body.cost ?? 0, 'Costo'), price: amount(req.body.price ?? 0, 'Precio'), minimum: amount(req.body.minimum ?? 0, 'Minimo', 3) };
-  res.status(201).json(await db.product.create({ data, include: { category: true, supplier: true } }));
+  const data = partial(req.body, productFields);
+  data.code = required(req.body?.code, 'Codigo', 100); data.name = required(req.body?.name, 'Nombre'); data.unit = required(req.body?.unit, 'Unidad', 50); data.categoryId = id(req.body?.categoryId); delete data.active;
+  res.status(201).json(withStatus(await db.product.create({ data, include: productInclude })));
 });
-router.get('/movements', async (req, res) => res.json(await db.movement.findMany({ include: { product: true, user: { select: { id: true, name: true } } }, orderBy: { createdAt: 'desc' }, take: 500 })));
-router.post('/movements', async (req, res) => {
-  const requestId = required(req.body.requestId, 'Identificador de solicitud');
-  const productId = id(req.body.productId);
-  const type = req.body.type;
-  if (!['ENTRY', 'EXIT'].includes(type)) throw fail(400, 'Tipo de movimiento invalido.');
-  const quantity = amount(req.body.quantity, 'Cantidad', 3);
-  if (Number(quantity) <= 0) throw fail(400, 'La cantidad debe ser mayor que cero.');
-  const note = optional(req.body.note, 'Nota', 500);
-  const existing = await db.movement.findUnique({ where: { requestId } });
-  if (existing) {
-    if (existing.userId !== req.user.id || existing.productId !== productId || existing.type !== type || !new Prisma.Decimal(existing.quantity).equals(quantity) || existing.note !== note) throw fail(409, 'Identificador de solicitud ya utilizado.');
-    return res.json(existing);
+router.patch('/products/:id', async (req, res) => { const product = await exists(db.product, req.params.id); res.json(withStatus(await db.product.update({ where: { id: product.id }, data: partial(req.body, productFields), include: productInclude }))); });
+router.get('/movements', async (req, res) => {
+  const where = {};
+  if (req.query.productId) where.productId = id(req.query.productId);
+  if (req.query.locationId) where.locationId = id(req.query.locationId);
+  if (req.query.type) { if (!['ENTRY', 'EXIT'].includes(req.query.type)) throw fail(400, 'Tipo invalido.'); where.type = req.query.type; }
+  if (req.query.from || req.query.to) {
+    where.createdAt = {};
+    for (const [key, field] of [['from', 'gte'], ['to', 'lte']]) if (req.query[key]) { const date = new Date(req.query[key]); if (isNaN(date.getTime())) throw fail(400, 'Fecha invalida.'); where.createdAt[field] = date; }
+    if (where.createdAt.gte && where.createdAt.lte && where.createdAt.gte > where.createdAt.lte) throw fail(400, 'Rango de fechas invalido.');
   }
-  const movement = await db.$transaction(async tx => {
-    const result = await tx.product.updateMany({ where: { id: productId, active: true, ...(type === 'EXIT' ? { stock: { gte: quantity } } : {}) }, data: { stock: type === 'ENTRY' ? { increment: quantity } : { decrement: quantity } } });
-    if (!result.count) throw fail(409, 'Producto inexistente, inactivo o con existencias insuficientes.');
-    return tx.movement.create({ data: { requestId, productId, userId: req.user.id, type, quantity, note } });
-  });
-  res.status(201).json(movement);
+  const take = req.query.limit ? id(req.query.limit) : 100;
+  if (take > 500) throw fail(400, 'El limite maximo es 500.');
+  res.json(await db.movement.findMany({ where, include: { product: true, location: true, user: { select: { id: true, name: true } } }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take }));
+});
+// Each operation is committed independently. requestId makes retries safe.
+async function registerMovement(body, user) {
+  const requestId = required(body?.requestId, 'Identificador de solicitud');
+  const productId = id(body?.productId);
+  const locationId = id(body?.locationId);
+  const type = body?.type;
+  if (!['ENTRY', 'EXIT'].includes(type)) throw fail(400, 'Tipo de movimiento invalido.');
+  const quantity = amount(body?.quantity, 'Cantidad', 3);
+  if (new Prisma.Decimal(quantity).lte(0)) throw fail(400, 'La cantidad debe ser mayor que cero.');
+  const note = optional(body?.note, 'Nota', 500);
+  const replay = existing => {
+    if (existing.userId !== user.id || existing.productId !== productId || existing.locationId !== locationId || existing.type !== type || !existing.quantity.equals(quantity) || existing.note !== note) throw fail(409, 'Identificador de solicitud ya utilizado.');
+    return { movement: existing, replayed: true };
+  };
+  const existing = await db.movement.findUnique({ where: { requestId } });
+  if (existing) return replay(existing);
+  try {
+    const movement = await db.$transaction(async tx => {
+      const locked = await tx.$queryRaw`SELECT id, active FROM Location WHERE id = ${locationId} FOR UPDATE`;
+      if (!locked.length || !locked[0].active) throw fail(409, 'Ubicacion inexistente o inactiva.');
+      const product = await tx.product.findUnique({ where: { id: productId }, select: { active: true } });
+      if (!product?.active) throw fail(409, 'Producto inexistente o inactivo.');
+      await tx.productStock.upsert({ where: { productId_locationId: { productId, locationId } }, create: { productId, locationId, quantity: 0 }, update: {} });
+      const balance = await tx.productStock.updateMany({ where: { productId, locationId, ...(type === 'EXIT' ? { quantity: { gte: quantity } } : {}) }, data: { quantity: type === 'ENTRY' ? { increment: quantity } : { decrement: quantity } } });
+      if (!balance.count) throw fail(409, 'Existencias insuficientes en esta ubicacion.');
+      const updated = await tx.product.updateMany({ where: { id: productId, active: true }, data: { stock: type === 'ENTRY' ? { increment: quantity } : { decrement: quantity } } });
+      if (!updated.count) throw fail(409, 'Producto inexistente o inactivo.');
+      return tx.movement.create({ data: { requestId, productId, locationId, userId: user.id, type, quantity, note } });
+    });
+    return { movement, replayed: false };
+  } catch (error) {
+    if (error.code === 'P2002' || error.statusCode === 409) { const found = await db.movement.findUnique({ where: { requestId } }); if (found) return replay(found); }
+    throw error;
+  }
+}
+router.post('/movements', async (req, res) => {
+  const result = await registerMovement(req.body, req.user);
+  res.status(result.replayed ? 200 : 201).json(result.movement);
+});
+// A conflict does not block other queued operations. Clients must keep rejected items for review.
+router.post('/sync/movements', async (req, res) => {
+  if (!Array.isArray(req.body?.movements) || req.body.movements.length < 1 || req.body.movements.length > 100) throw fail(400, 'Envie entre 1 y 100 movimientos.');
+  const results = [];
+  for (const entry of req.body.movements) {
+    try {
+      const result = await registerMovement(entry, req.user);
+      results.push({ requestId: entry.requestId, status: result.replayed ? 'already_applied' : 'applied', movement: result.movement });
+    } catch (error) {
+      if (!error.statusCode || error.statusCode >= 500) throw error;
+      results.push({ requestId: typeof entry?.requestId === 'string' ? entry.requestId : null, status: 'rejected', code: error.statusCode, message: error.message });
+    }
+  }
+  res.json({ results });
+});
+// A physical count is an immutable observation. It never changes product balances.
+router.get('/inventory-counts', async (req, res) => {
+  res.json(await db.inventoryCount.findMany({ orderBy: { id: 'desc' }, take: 100, select: { id: true, createdAt: true, note: true, _count: { select: { items: true } } } }));
+});
+router.get('/inventory-counts/:id', async (req, res) => {
+  const count = await db.inventoryCount.findUnique({ where: { id: id(req.params.id) }, include: { items: true } });
+  if (!count) throw fail(404, 'Conteo no encontrado.');
+  const previous = await db.inventoryCount.findFirst({ where: { id: { lt: count.id } }, orderBy: { id: 'desc' }, include: { items: true } });
+  res.json({ count, previous });
+});
+router.post('/inventory-counts', async (req, res) => {
+  const requestId = required(req.body?.requestId, 'Identificador de solicitud');
+  const note = optional(req.body?.note, 'Nota', 500);
+  if (!Array.isArray(req.body?.items) || !req.body.items.length || req.body.items.length > 10000) throw fail(400, 'Envie entre 1 y 10000 cantidades contadas.');
+  const items = req.body.items.map(item => ({ productId: id(item?.productId), locationId: id(item?.locationId), quantity: amount(item?.quantity, 'Cantidad', 3) }));
+  const key = item => `${item.productId}:${item.locationId}`;
+  const keys = new Set(items.map(key));
+  if (keys.size !== items.length) throw fail(400, 'Hay productos y ubicaciones duplicados.');
+  const replay = existing => {
+    const byKey = new Map(existing.items.map(item => [key(item), item]));
+    if (existing.note !== note || byKey.size !== items.length || items.some(item => !byKey.has(key(item)) || !byKey.get(key(item)).quantity.equals(item.quantity))) throw fail(409, 'Identificador de solicitud ya utilizado.');
+    return res.json(existing);
+  };
+  const existing = await db.inventoryCount.findUnique({ where: { requestId }, include: { items: true } });
+  if (existing) return replay(existing);
+  try {
+    const result = await db.$transaction(async tx => {
+      // Serializes submissions for the one application user.
+      await tx.$queryRaw`SELECT id FROM User WHERE id = ${req.user.id} FOR UPDATE`;
+      const products = await tx.product.findMany({ where: { active: true }, select: { id: true, name: true, unit: true } });
+      const locations = await tx.location.findMany({ where: { active: true }, select: { id: true, name: true } });
+      if (!products.length || !locations.length) throw fail(409, 'Se necesitan productos y ubicaciones activos.');
+      if (items.length !== products.length * locations.length) throw fail(400, 'Incluya una cantidad para cada producto y ubicacion activos, incluso si es cero.');
+      const productMap = new Map(products.map(p => [p.id, p]));
+      const locationMap = new Map(locations.map(l => [l.id, l]));
+      if (items.some(item => !productMap.has(item.productId) || !locationMap.has(item.locationId))) throw fail(400, 'El conteo incluye productos o ubicaciones inactivos o inexistentes.');
+      const count = await tx.inventoryCount.create({ data: { requestId, note, items: { create: items.map(item => ({ ...item, productName: productMap.get(item.productId).name, productUnit: productMap.get(item.productId).unit, locationName: locationMap.get(item.locationId).name })) } }, include: { items: true } });
+      return count;
+    });
+    return res.status(201).json(result);
+  } catch (error) {
+    if (error.code === 'P2002') { const found = await db.inventoryCount.findUnique({ where: { requestId }, include: { items: true } }); if (found) return replay(found); }
+    throw error;
+  }
+});
+// Quote every CSV cell and neutralize spreadsheet formula prefixes in text fields.
+function csvText(value, numeric = false) {
+  let text = String(value ?? '');
+  if (!numeric && (/^[\s\x00-\x1f]*[=+@-]/.test(text) || /^[\t\r\n]/.test(text))) text = "'" + text;
+  return '"' + text.replace(/"/g, '""') + '"';
+}
+router.get('/reports/inventory.xlsx', async (req, res) => {
+  const buffer = await createInventoryWorkbook(db);
+  res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.set('Content-Disposition', 'attachment; filename="inventario-rancho-grande.xlsx"');
+  res.send(Buffer.from(buffer));
+});
+router.get('/reports/inventory.csv', async (req, res) => {
+  const products = await db.product.findMany({ where: { active: true }, include: productInclude, orderBy: { name: 'asc' } });
+  const rows = [['Codigo', 'Producto', 'Categoria', 'Proveedor', 'Ubicacion', 'Unidad', 'Existencia', 'Minimo general', 'Costo', 'Precio', 'Valor de inventario', 'Utilidad potencial'],
+    ...products.flatMap(p => (p.stocks.length ? p.stocks : [{ location: { name: 'Sin existencias' }, quantity: new Prisma.Decimal(0) }]).map(stock => [p.code, p.name, p.category.name, p.supplier?.name ?? '', stock.location.name, p.unit, stock.quantity.toString(), p.minimum.toString(), p.cost.toFixed(2), p.price.toFixed(2), stock.quantity.mul(p.cost).toFixed(2), stock.quantity.mul(p.price.minus(p.cost)).toFixed(2)]))];
+  res.set('Content-Type', 'text/csv; charset=utf-8');
+  res.set('Content-Disposition', 'attachment; filename="inventario.csv"');
+  res.send('\uFEFF' + rows.map((row, rowIndex) => row.map((cell, index) => csvText(cell, rowIndex > 0 && index >= 6)).join(',')).join('\r\n') + '\r\n');
+});
+router.get('/reports/inventory', async (req, res) => {
+  const products = await db.product.findMany({ where: { active: true }, include: productInclude, orderBy: { name: 'asc' } });
+  res.json(products.map(p => ({ ...withStatus(p), inventoryCost: p.stock.mul(p.cost).toFixed(2), potentialGrossProfit: p.stock.mul(p.price.minus(p.cost)).toFixed(2) })));
+});
+router.get('/reports/categories', async (req, res) => {
+  const products = await db.product.findMany({ where: { active: true }, include: { category: true } });
+  const groups = new Map();
+  for (const p of products) {
+    const item = groups.get(p.categoryId) || { categoryId: p.categoryId, category: p.category.name, products: 0, lowStock: 0, inventoryCost: new Prisma.Decimal(0) };
+    item.products++; if (p.stock.lte(p.minimum)) item.lowStock++;
+    item.inventoryCost = item.inventoryCost.plus(p.stock.mul(p.cost));
+    groups.set(p.categoryId, item);
+  }
+  res.json([...groups.values()].map(item => ({ ...item, inventoryCost: item.inventoryCost.toFixed(2) })));
+});
+router.post('/assistant/query', async (req, res) => {
+  const query = required(req.body?.query, 'Consulta', 500).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  if (/agotad|baj[oa]s? (stock|existencia)|poc[oa]s? (stock|existencia)|alerta/.test(query)) {
+    const products = await db.product.findMany({ where: { active: true }, orderBy: { name: 'asc' } });
+    const alerts = products.filter(p => p.stock.lte(p.minimum)).map(p => ({ id: p.id, code: p.code, name: p.name, stock: p.stock, minimum: p.minimum, unit: p.unit }));
+    return res.json({ type: 'stock_alerts', message: alerts.length ? `Hay ${alerts.length} productos con existencias bajas o agotadas.` : 'No hay productos con existencias bajas o agotadas.', products: alerts });
+  }
+  if (/movimiento|entrada|salida/.test(query)) {
+    const movements = await db.movement.findMany({ take: 10, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], include: { product: { select: { name: true, unit: true } }, location: { select: { name: true } } } });
+    return res.json({ type: 'recent_movements', message: `Se muestran ${movements.length} movimientos recientes.`, movements });
+  }
+  return res.json({ type: 'unsupported', message: 'Puedo consultar alertas de inventario y movimientos recientes. Usa los filtros de inventario para buscar un producto.' });
 });
 router.get('/reports/summary', async (req, res) => {
-  const products = await db.product.findMany({ where: { active: true }, include: { category: true } });
+  const products = await db.product.findMany({ where: { active: true } });
   const inventoryCost = products.reduce((sum, p) => sum.plus(p.stock.mul(p.cost)), new Prisma.Decimal(0));
   const potentialGrossProfit = products.reduce((sum, p) => sum.plus(p.stock.mul(p.price.minus(p.cost))), new Prisma.Decimal(0));
   res.json({ products: products.length, lowStock: products.filter(p => p.stock.lte(p.minimum)).length, inventoryCost: inventoryCost.toFixed(2), potentialGrossProfit: potentialGrossProfit.toFixed(2) });

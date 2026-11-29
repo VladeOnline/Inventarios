@@ -20,7 +20,8 @@ function secret() {
 }
 function signToken(user) {
   const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
-  const token = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ sub: String(user.id), exp: Math.floor(Date.now() / 1000) + 8 * 3600 })}`;
+  const pwd = crypto.createHash('sha256').update(user.passwordHash || '').digest('hex');
+  const token = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ sub: String(user.id), pwd, exp: Math.floor(Date.now() / 1000) + 8 * 3600 })}`;
   return `${token}.${crypto.createHmac('sha256', secret()).update(token).digest('base64url')}`;
 }
 function verifyToken(token) {
@@ -34,4 +35,9 @@ function verifyToken(token) {
   if (header.alg !== 'HS256' || !/^\d+$/.test(payload.sub) || !Number.isFinite(payload.exp) || payload.exp <= Date.now() / 1000) throw new Error('Token invalido');
   return Number(payload.sub);
 }
-module.exports = { hashPassword, verifyPassword, signToken, verifyToken };
+function tokenMatchesPassword(token, user) {
+  const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+  const current = crypto.createHash('sha256').update(user.passwordHash).digest('hex');
+  return typeof payload.pwd === 'string' && payload.pwd === current;
+}
+module.exports = { hashPassword, verifyPassword, signToken, verifyToken, tokenMatchesPassword };

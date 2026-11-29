@@ -35,6 +35,23 @@ model Supplier {
   products Product[]
   createdAt DateTime @default(now())
 }
+model Location {
+  id Int @id @default(autoincrement())
+  name String @unique @db.VarChar(191)
+  active Boolean @default(true)
+  createdAt DateTime @default(now())
+  stocks ProductStock[]
+  movements Movement[]
+  countItems InventoryCountItem[]
+}
+model ProductStock {
+  productId Int
+  locationId Int
+  quantity Decimal @default(0) @db.Decimal(14, 3)
+  product Product @relation(fields: [productId], references: [id])
+  location Location @relation(fields: [locationId], references: [id])
+  @@id([productId, locationId])
+}
 model Product {
   id Int @id @default(autoincrement())
   code String @unique @db.VarChar(100)
@@ -50,6 +67,8 @@ model Product {
   supplierId Int?
   supplier Supplier? @relation(fields: [supplierId], references: [id])
   movements Movement[]
+  stocks ProductStock[]
+  countItems InventoryCountItem[]
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
@@ -65,8 +84,32 @@ model Movement {
   note String? @db.VarChar(500)
   productId Int
   product Product @relation(fields: [productId], references: [id])
+  locationId Int
+  location Location @relation(fields: [locationId], references: [id])
   userId Int
   user User @relation(fields: [userId], references: [id])
   createdAt DateTime @default(now())
   @@index([productId, createdAt])
+}
+
+// Physical counts are observations; they do not change stock automatically.
+model InventoryCount {
+  id Int @id @default(autoincrement())
+  requestId String? @unique @db.VarChar(191)
+  createdAt DateTime @default(now())
+  note String? @db.VarChar(500)
+  items InventoryCountItem[]
+}
+model InventoryCountItem {
+  countId Int
+  productId Int
+  locationId Int
+  quantity Decimal @db.Decimal(14, 3)
+  productName String @db.VarChar(191)
+  productUnit String @db.VarChar(50)
+  locationName String @db.VarChar(191)
+  count InventoryCount @relation(fields: [countId], references: [id])
+  product Product @relation(fields: [productId], references: [id])
+  location Location @relation(fields: [locationId], references: [id])
+  @@id([countId, productId, locationId])
 }
