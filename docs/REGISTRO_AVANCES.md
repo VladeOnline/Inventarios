@@ -458,3 +458,10 @@ Esta organizacion se usa solo mientras se recibe el WBS formal. No reemplaza el 
 - Se acordo con el usuario conservar los conteos y compararlos. Se eligio no alterar existencias automaticamente al guardar un conteo fisico; el ajuste confirmado queda pendiente. El backend guarda cantidades por producto y ubicacion, incluso ceros, como registro inmutable y evita duplicados por reintento.
 - Se implemento descarga XLSX con inventario actual y hojas de conteos, comparacion, productos, movimientos, proveedores, categorias y ubicaciones. Las diferencias de conteo no se tratan como ventas automaticas, ya que tambien pueden incluir entradas y ajustes.
 - Se probaron dos conteos, sus reintentos, la conservacion de existencias y la lectura del archivo Excel generado. La interfaz de captura y descarga y la validacion del flujo con el propietario aun estan pendientes.
+
+## Integracion inicial de interfaz y Gemini
+
+- Se conecto la interfaz React con autenticacion, inventario por ubicacion, movimientos, proveedores, ubicaciones, conteos, descarga XLSX, consulta local y registros de facturas. La emision fiscal y vinculacion de facturas con movimientos siguen pendientes.
+- Se preparo la conexion al servicio Gemini desde el servidor con clave en variables locales; la pregunta solo se envia si el usuario selecciona Gemini y confirma. La inclusion de nombres, codigos, presentaciones, saldos, minimos y ubicaciones se controla con una seleccion adicional. No se ha probado con una clave real.
+- Pruebas: compilacion frontend; pruebas del backend, integracion de inventario y facturas en MySQL y pruebas simuladas de Gemini. El acceso al navegador automatizado no estuvo disponible; falta validar visualmente y en telefono.
+- Pendientes: primera cuenta local, clave de Gemini, pruebas visuales, PWA offline, respaldos, seguridad de despliegue, emision electronica, confirmacion de reglas y entrega.

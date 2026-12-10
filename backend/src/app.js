@@ -6,6 +6,8 @@ const healthRoutes = require('./routes/health.routes');
 const businessRoutes = require('./routes/business.routes');
 const app = express();
 app.use(cors());
+// Los conteos incluyen una cantidad por cada combinación de producto y bodega.
+app.use('/api/inventory-counts', express.json({ limit: '2mb' }));
 app.use(express.json({ limit: '32kb' }));
 app.use('/api/health', healthRoutes);
 app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec));

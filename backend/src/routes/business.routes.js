@@ -1,7 +1,10 @@
 const express = require('express');
 const { Prisma } = require('@prisma/client');
 const db = require('../db');
+const { askGemini } = require('../gemini');
+const { movementPeriod, matchProducts, normalize } = require('../local-assistant');
 const { createInventoryWorkbook } = require('../reports/inventory-workbook');
+const { createInventoryPdf } = require('../reports/inventory-pdf');
 const { hashPassword, verifyPassword, signToken, verifyToken, tokenMatchesPassword } = require('../auth');
 const router = express.Router();
 const fail = (status, message) => Object.assign(new Error(message), { statusCode: status });
@@ -66,6 +69,7 @@ router.use(async (req, res, next) => {
   req.user = user;
   next();
 });
+router.use('/invoices', require('./invoice.routes'));
 router.get('/auth/me', (req, res) => res.json(publicUser(req.user)));
 router.post('/auth/change-password', async (req, res) => {
   if (typeof req.body?.currentPassword !== 'string' || !(await verifyPassword(req.body.currentPassword, req.user.passwordHash))) throw fail(401, 'Contrasena actual incorrecta.');
@@ -114,7 +118,20 @@ router.post('/products', async (req, res) => {
   data.code = required(req.body?.code, 'Codigo', 100); data.name = required(req.body?.name, 'Nombre'); data.unit = required(req.body?.unit, 'Unidad', 50); data.categoryId = id(req.body?.categoryId); delete data.active;
   res.status(201).json(withStatus(await db.product.create({ data, include: productInclude })));
 });
-router.patch('/products/:id', async (req, res) => { const product = await exists(db.product, req.params.id); res.json(withStatus(await db.product.update({ where: { id: product.id }, data: partial(req.body, productFields), include: productInclude }))); });
+router.patch('/products/:id', async (req, res) => {
+  const product = await exists(db.product, req.params.id);
+  const data = partial(req.body, productFields);
+  if (data.active === false) {
+    const updated = await db.$transaction(async tx => {
+      // The conditional update locks the product and prevents hiding stock during concurrent movements.
+      const result = await tx.product.updateMany({ where: { id: product.id, stock: 0 }, data });
+      if (!result.count) throw fail(409, 'El producto tiene existencias. Registra las salidas necesarias antes de desactivarlo.');
+      return tx.product.findUnique({ where: { id: product.id }, include: productInclude });
+    });
+    return res.json(withStatus(updated));
+  }
+  res.json(withStatus(await db.product.update({ where: { id: product.id }, data, include: productInclude })));
+});
 router.get('/movements', async (req, res) => {
   const where = {};
   if (req.query.productId) where.productId = id(req.query.productId);
@@ -183,7 +200,54 @@ router.post('/sync/movements', async (req, res) => {
   }
   res.json({ results });
 });
-// A physical count is an immutable observation. It never changes product balances.
+// The last observation can be either a review or an older complete inventory count.
+async function latestObservation(client, productId, locationId) {
+  const [review, countItem] = await Promise.all([
+    client.inventoryReview.findFirst({ where: { productId, locationId }, orderBy: { id: 'desc' } }),
+    client.inventoryCountItem.findFirst({ where: { productId, locationId }, orderBy: { countId: 'desc' }, include: { count: { select: { createdAt: true } } } }),
+  ]);
+  if (countItem && (!review || countItem.count.createdAt > review.createdAt)) return { quantity: countItem.quantity, createdAt: countItem.count.createdAt };
+  return review ? { quantity: review.quantity, createdAt: review.createdAt } : null;
+}
+router.get('/inventory-reviews/latest', async (req, res) => {
+  const productId = id(req.query.productId), locationId = id(req.query.locationId);
+  res.json({ previous: await latestObservation(db, productId, locationId) });
+});
+router.get('/inventory-reviews', async (req, res) => {
+  res.json(await db.inventoryReview.findMany({ orderBy: { id: 'desc' }, take: 50 }));
+});
+router.post('/inventory-reviews', async (req, res) => {
+  const requestId = required(req.body?.requestId, 'Identificador de solicitud');
+  const productId = id(req.body?.productId), locationId = id(req.body?.locationId);
+  const quantity = amount(req.body?.quantity, 'Cantidad', 3);
+  const replay = existing => {
+    if (existing.productId !== productId || existing.locationId !== locationId || !existing.quantity.equals(quantity)) throw fail(409, 'Identificador de solicitud ya utilizado.');
+    return res.json(existing);
+  };
+  const existing = await db.inventoryReview.findUnique({ where: { requestId } });
+  if (existing) return replay(existing);
+  try {
+    const result = await db.$transaction(async tx => {
+      // Movements also lock the location first, keeping this balance snapshot consistent.
+      const locked = await tx.$queryRaw`SELECT id, name, active FROM Location WHERE id = ${locationId} FOR UPDATE`;
+      if (!locked.length || !locked[0].active) throw fail(409, 'Ubicacion inexistente o inactiva.');
+      const lockedProduct = await tx.$queryRaw`SELECT id, active FROM Product WHERE id = ${productId} FOR UPDATE`;
+      if (!lockedProduct.length || !lockedProduct[0].active) throw fail(409, 'Producto inexistente o inactivo.');
+      const product = await tx.product.findUnique({ where: { id: productId }, select: { name: true, unit: true, active: true } });
+      if (!product?.active) throw fail(409, 'Producto inexistente o inactivo.');
+      const [stock, previous] = await Promise.all([
+        tx.productStock.findUnique({ where: { productId_locationId: { productId, locationId } } }),
+        latestObservation(tx, productId, locationId),
+      ]);
+      return tx.inventoryReview.create({ data: { requestId, productId, locationId, productName: product.name, productUnit: product.unit, locationName: locked[0].name, quantity, systemQuantity: stock?.quantity ?? new Prisma.Decimal(0), previousQuantity: previous?.quantity ?? null, previousAt: previous?.createdAt ?? null } });
+    });
+    res.status(201).json(result);
+  } catch (error) {
+    if (error.code === 'P2002') { const found = await db.inventoryReview.findUnique({ where: { requestId } }); if (found) return replay(found); }
+    throw error;
+  }
+});
+// Complete physical counts remain available for existing history and comparisons.
 router.get('/inventory-counts', async (req, res) => {
   res.json(await db.inventoryCount.findMany({ orderBy: { id: 'desc' }, take: 100, select: { id: true, createdAt: true, note: true, _count: { select: { items: true } } } }));
 });
@@ -240,6 +304,14 @@ router.get('/reports/inventory.xlsx', async (req, res) => {
   res.set('Content-Disposition', 'attachment; filename="inventario-rancho-grande.xlsx"');
   res.send(Buffer.from(buffer));
 });
+router.get('/reports/inventory.pdf', async (req, res) => {
+  const locationId = req.query.locationId === undefined || req.query.locationId === '' ? undefined : id(req.query.locationId);
+  if (req.query.lowStock !== undefined && !['true', 'false'].includes(req.query.lowStock)) throw fail(400, 'Filtro de existencias bajas invalido.');
+  const buffer = await createInventoryPdf(db, { locationId, lowStock: req.query.lowStock === 'true' });
+  res.set('Content-Type', 'application/pdf');
+  res.set('Content-Disposition', 'attachment; filename="inventario-rancho-grande.pdf"');
+  res.send(buffer);
+});
 router.get('/reports/inventory.csv', async (req, res) => {
   const products = await db.product.findMany({ where: { active: true }, include: productInclude, orderBy: { name: 'asc' } });
   const rows = [['Codigo', 'Producto', 'Categoria', 'Proveedor', 'Ubicacion', 'Unidad', 'Existencia', 'Minimo general', 'Costo', 'Precio', 'Valor de inventario', 'Utilidad potencial'],
@@ -263,6 +335,19 @@ router.get('/reports/categories', async (req, res) => {
   }
   res.json([...groups.values()].map(item => ({ ...item, inventoryCost: item.inventoryCost.toFixed(2) })));
 });
+router.post('/assistant/gemini', async (req, res) => {
+  const query = required(req.body?.query, 'Consulta', 500);
+  if (req.body?.includeInventory !== undefined && typeof req.body.includeInventory !== 'boolean') throw fail(400, 'La opcion de inventario debe ser verdadera o falsa.');
+  let inventory;
+  if (req.body?.includeInventory) {
+    const products = await db.product.findMany({ where: { active: true }, select: { code: true, name: true, unit: true, stock: true, minimum: true, stocks: { select: { quantity: true, location: { select: { name: true } } } } }, take: 201, orderBy: { name: 'asc' } });
+    if (products.length > 200) throw fail(400, 'Hay más de 200 productos; la consulta con inventario todavía no admite catálogos mayores.');
+    inventory = products;
+  }
+  const answer = await askGemini(query, { inventory });
+  if (!answer.available) return res.status(503).json({ message: answer.reason === 'not_configured' ? 'Gemini no esta configurado. Puedes usar las consultas locales.' : 'Gemini no esta disponible. Puedes usar las consultas locales.', reason: answer.reason });
+  res.json({ type: 'gemini', message: answer.answer });
+});
 router.post('/assistant/query', async (req, res) => {
   const query = required(req.body?.query, 'Consulta', 500).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
   if (/agotad|baj[oa]s? (stock|existencia)|poc[oa]s? (stock|existencia)|alerta/.test(query)) {
@@ -271,10 +356,29 @@ router.post('/assistant/query', async (req, res) => {
     return res.json({ type: 'stock_alerts', message: alerts.length ? `Hay ${alerts.length} productos con existencias bajas o agotadas.` : 'No hay productos con existencias bajas o agotadas.', products: alerts });
   }
   if (/movimiento|entrada|salida/.test(query)) {
-    const movements = await db.movement.findMany({ take: 10, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], include: { product: { select: { name: true, unit: true } }, location: { select: { name: true } } } });
-    return res.json({ type: 'recent_movements', message: `Se muestran ${movements.length} movimientos recientes.`, movements });
+    const period = movementPeriod(query);
+    if (period?.error) return res.json({ type: 'unsupported', message: period.error });
+    const entry = /\bentradas?\b/.test(query), exit = /\bsalidas?\b/.test(query);
+    const where = { ...(period ? { createdAt: { gte: period.start, lt: period.end } } : {}), ...(entry !== exit ? { type: entry ? 'ENTRY' : 'EXIT' } : {}) };
+    const limit = period ? 100 : 10;
+    const movements = await db.movement.findMany({ where, take: limit + 1, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], include: { product: { select: { name: true, unit: true } }, location: { select: { name: true } } } });
+    const extra = movements.length > limit;
+    return res.json({ type: 'recent_movements', message: `${period ? `Período: ${period.label} (hora de Costa Rica).` : 'Últimos movimientos, sin filtro de fechas.'} ${entry !== exit ? (entry ? 'Solo entradas.' : 'Solo salidas.') : 'Entradas y salidas.'} ${extra ? `Se muestran los ${limit} más recientes; hay más resultados.` : `Se muestran ${movements.length} movimientos.`}`, movements: movements.slice(0, limit) });
   }
-  return res.json({ type: 'unsupported', message: 'Puedo consultar alertas de inventario y movimientos recientes. Usa los filtros de inventario para buscar un producto.' });
+  const products = await db.product.findMany({ where: { active: true }, select: { code: true, name: true, unit: true, stock: true, stocks: { select: { quantity: true, location: { select: { name: true } } } } }, orderBy: { name: 'asc' } });
+  const matches = matchProducts(query, products);
+  if (matches.length) {
+    const locations = await db.location.findMany({ where: { active: true }, select: { name: true } });
+    const selected = locations.filter(l => (` ${normalize(query).replace(/[^a-z0-9]+/g, ' ')} `).includes(` ${normalize(l.name).replace(/[^a-z0-9]+/g, ' ')} `));
+    const shown = matches.slice(0, 10);
+    const lines = shown.map(p => {
+      const stocks = selected.length ? selected : locations;
+      const details = stocks.map(l => `${l.name}: ${p.stocks.find(s => s.location.name === l.name)?.quantity ?? 0} ${p.unit}`).join('; ');
+      return `${p.name} (${p.code}) — ${details || 'sin ubicaciones activas'}; total general: ${p.stock} ${p.unit}.`;
+    });
+    return res.json({ type: 'product_stock', message: `${matches.length > 1 ? `Encontré ${matches.length} productos. ` : ''}${lines.join('\n')}${matches.length > 10 ? '\nSe muestran los primeros 10; usa un nombre o código más específico.' : ''}` });
+  }
+  return res.json({ type: 'unsupported', message: 'No encontré el producto o no entendí la consulta. Prueba con su nombre o código, «productos con bajo stock» o «salidas de esta semana».' });
 });
 router.get('/reports/summary', async (req, res) => {
   const products = await db.product.findMany({ where: { active: true } });

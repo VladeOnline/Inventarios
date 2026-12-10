@@ -43,6 +43,7 @@ model Location {
   stocks ProductStock[]
   movements Movement[]
   countItems InventoryCountItem[]
+  reviews InventoryReview[]
 }
 model ProductStock {
   productId Int
@@ -69,6 +70,7 @@ model Product {
   movements Movement[]
   stocks ProductStock[]
   countItems InventoryCountItem[]
+  reviews InventoryReview[]
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
@@ -112,4 +114,68 @@ model InventoryCountItem {
   product Product @relation(fields: [productId], references: [id])
   location Location @relation(fields: [locationId], references: [id])
   @@id([countId, productId, locationId])
+}
+
+// Individual physical reviews preserve the system balance and previous observation at that time.
+model InventoryReview {
+  id Int @id @default(autoincrement())
+  requestId String @unique @db.VarChar(191)
+  productId Int
+  locationId Int
+  product Product @relation(fields: [productId], references: [id])
+  location Location @relation(fields: [locationId], references: [id])
+  productName String @db.VarChar(191)
+  productUnit String @db.VarChar(50)
+  locationName String @db.VarChar(191)
+  quantity Decimal @db.Decimal(14, 3)
+  systemQuantity Decimal @db.Decimal(14, 3)
+  previousQuantity Decimal? @db.Decimal(14, 3)
+  previousAt DateTime?
+  createdAt DateTime @default(now())
+  @@index([productId, locationId, id])
+}
+
+// Local records are drafts or references to externally issued invoices, not fiscal issuance.
+enum InvoiceKind {
+  DRAFT
+  EXTERNAL_RECORDED
+}
+model Invoice {
+  id Int @id @default(autoincrement())
+  requestId String @unique @db.VarChar(191)
+  payloadHash String @db.Char(64)
+  kind InvoiceKind
+  externalNumber String? @db.VarChar(100)
+  externalKey String? @unique @db.VarChar(100)
+  issuedAt DateTime?
+  customerName String @db.VarChar(191)
+  customerIdentification String? @db.VarChar(50)
+  customerEmail String? @db.VarChar(191)
+  currency String @db.Char(3)
+  saleCondition String @db.VarChar(50)
+  creditDays Int?
+  paymentMethod String? @db.VarChar(100)
+  notes String? @db.VarChar(500)
+  subtotal Decimal @db.Decimal(18, 2)
+  discountTotal Decimal @db.Decimal(18, 2)
+  taxTotal Decimal @db.Decimal(18, 2)
+  total Decimal @db.Decimal(18, 2)
+  createdAt DateTime @default(now())
+  lines InvoiceLine[]
+  @@index([createdAt])
+}
+model InvoiceLine {
+  id Int @id @default(autoincrement())
+  invoiceId Int
+  invoice Invoice @relation(fields: [invoiceId], references: [id])
+  code String? @db.VarChar(100)
+  description String @db.VarChar(191)
+  unit String @db.VarChar(50)
+  quantity Decimal @db.Decimal(14, 3)
+  unitPrice Decimal @db.Decimal(14, 2)
+  discount Decimal @db.Decimal(18, 2)
+  tax Decimal @db.Decimal(18, 2)
+  subtotal Decimal @db.Decimal(18, 2)
+  total Decimal @db.Decimal(18, 2)
+  @@index([invoiceId])
 }
