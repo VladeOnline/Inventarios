@@ -338,15 +338,21 @@ router.get('/reports/categories', async (req, res) => {
 router.post('/assistant/gemini', async (req, res) => {
   const query = required(req.body?.query, 'Consulta', 500);
   if (req.body?.includeInventory !== undefined && typeof req.body.includeInventory !== 'boolean') throw fail(400, 'La opcion de inventario debe ser verdadera o falsa.');
+  const history = req.body?.history ?? [];
+  if (!Array.isArray(history) || history.length > 12 || history.some(item => !item || !['user', 'assistant'].includes(item.role) || typeof item.text !== 'string' || item.text.length > 1000)) throw fail(400, 'Historial de conversación inválido.');
   let inventory;
   if (req.body?.includeInventory) {
     const products = await db.product.findMany({ where: { active: true }, select: { code: true, name: true, unit: true, stock: true, minimum: true, stocks: { select: { quantity: true, location: { select: { name: true } } } } }, take: 201, orderBy: { name: 'asc' } });
     if (products.length > 200) throw fail(400, 'Hay más de 200 productos; la consulta con inventario todavía no admite catálogos mayores.');
     inventory = products;
   }
-  const answer = await askGemini(query, { inventory });
+  const answer = await askGemini(query, { inventory, history, actions: true });
   if (!answer.available) return res.status(503).json({ message: answer.reason === 'not_configured' ? 'Gemini no esta configurado. Puedes usar las consultas locales.' : 'Gemini no esta disponible. Puedes usar las consultas locales.', reason: answer.reason });
-  res.json({ type: 'gemini', message: answer.answer });
+  res.json({ type: 'gemini', message: answer.answer, ...(answer.proposal ? { proposal: answer.proposal } : {}) });
+});
+router.get('/assistant/gemini/status', async (req, res) => {
+  const answer = await askGemini('Responde únicamente: OK');
+  res.json({ available: answer.available, reason: answer.reason || null });
 });
 router.post('/assistant/query', async (req, res) => {
   const query = required(req.body?.query, 'Consulta', 500).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();

@@ -3,6 +3,7 @@ import { ArrowLeftRight, ArrowRight, BarChart3, Boxes, ChevronDown, ChevronLeft,
 import { buildMovementSeries } from './movement-chart'
 import { normalizeQuantity, quantityError } from './quantity'
 import { prepareCount } from './inventory-count'
+import { prepareAssistantAction } from './assistant-actions'
 
 const API = import.meta.env.VITE_API_BASE_URL || '/api'
 const nav = [
@@ -148,6 +149,7 @@ function App() {
   const [token, setToken] = useState(() => sessionStorage.getItem('rag_token') || '')
   const [view, setView] = useState('dashboard'), [data, setData] = useState(null), [error, setError] = useState(''), [message, setMessage] = useState(''), [busy, setBusy] = useState(false)
   const [search, setSearch] = useState(''), [locationFilter, setLocationFilter] = useState(''), [conversation, setConversation] = useState([]), [mode, setMode] = useState('local'), [consent, setConsent] = useState(false), [shareInventory, setShareInventory] = useState(false), [chatQuery, setChatQuery] = useState('')
+  const [geminiStatus, setGeminiStatus] = useState('unknown'), [checkingGemini, setCheckingGemini] = useState(false), [pendingAction, setPendingAction] = useState(null)
   const [movementKey, setMovementKey] = useState(uid), [countKey, setCountKey] = useState(uid), [invoiceKey, setInvoiceKey] = useState(uid)
   const [movementType, setMovementType] = useState('ENTRY'), [movementProduct, setMovementProduct] = useState(''), [movementLocation, setMovementLocation] = useState('')
   const [productCategory, setProductCategory] = useState(''), [createdProduct, setCreatedProduct] = useState(null)
@@ -156,7 +158,7 @@ function App() {
   const [reportLocation, setReportLocation] = useState(''), [reportLowStock, setReportLowStock] = useState(false)
   const [menuCollapsed, setMenuCollapsed] = useState(false), [navGroups, setNavGroups] = useState({ operations: true, management: true })
   const [invoiceKind, setInvoiceKind] = useState('DRAFT'), [invoiceLines, setInvoiceLines] = useState(() => [uid()])
-  const logout = useCallback(() => { sessionStorage.removeItem('rag_token'); setToken(''); setData(null); setConversation([]) }, [])
+  const logout = useCallback(() => { sessionStorage.removeItem('rag_token'); setToken(''); setData(null); setConversation([]); setPendingAction(null); setGeminiStatus('unknown'); setConsent(false); setShareInventory(false) }, [])
   const load = useCallback(async () => {
     if (!token) return
     try {
@@ -165,6 +167,25 @@ function App() {
     } catch (e) { if (e.status === 401) logout(); else setError(`No se pudieron cargar los datos: ${e.message}`) }
   }, [token, logout])
   useEffect(() => { load() }, [load])
+  useEffect(() => {
+    const offline = () => setGeminiStatus('offline')
+    const online = async () => {
+      setGeminiStatus('unknown')
+      if (!token || view !== 'assistant' || mode !== 'gemini') return
+      try {
+        const result = await call('/assistant/gemini/status', token)
+        setGeminiStatus(result.available ? 'connected' : result.reason === 'not_configured' ? 'not_configured' : 'unavailable')
+      } catch {
+        setGeminiStatus('unavailable')
+      }
+    }
+    window.addEventListener('offline', offline)
+    window.addEventListener('online', online)
+    return () => {
+      window.removeEventListener('offline', offline)
+      window.removeEventListener('online', online)
+    }
+  }, [token, view, mode])
   useEffect(() => { if (editingProduct) document.getElementById('product-edit')?.scrollIntoView({ block: 'start' }) }, [editingProduct])
   useEffect(() => { if (editingSupplier) document.getElementById('supplier-form')?.scrollIntoView({ block: 'start' }) }, [editingSupplier])
   useEffect(() => { if (editingLocation) document.getElementById('location-form')?.scrollIntoView({ block: 'start' }) }, [editingLocation])
@@ -184,9 +205,41 @@ function App() {
   async function ask(event) {
     event.preventDefault(); const form = event.currentTarget; const query = vals(form).query?.trim(); if (!query) return
     if (mode === 'gemini' && !consent) { setError('Confirma el envío de la consulta a Google.'); return }
-    setBusy(true); setError(''); setConversation(c => [...c, { role: 'Tú', text: query }]); setChatQuery('')
-    try { const result = await post(mode === 'gemini' ? '/assistant/gemini' : '/assistant/query', token, { query, ...(mode === 'gemini' ? { includeInventory: shareInventory } : {}) }); const details = result.products?.map(p => `${p.name}: ${p.stock} ${p.unit}`).join('\n') || result.movements?.map(m => `${costaRicaDate(m.createdAt)} · ${m.type === 'ENTRY' ? 'Entrada' : 'Salida'} · ${m.product.name}: ${m.quantity} ${m.product.unit} · ${m.location.name}`).join('\n'); setConversation(c => [...c, { role: mode === 'gemini' ? 'Gemini' : 'Asistente local', text: [result.message, details].filter(Boolean).join('\n') }]) }
-    catch (e) { setConversation(c => [...c, { role: 'Asistente', text: e.message }]) } finally { setBusy(false) }
+    setBusy(true); setError(''); setPendingAction(null); setConversation(c => [...c, { role: 'Tú', text: query, mode }]); setChatQuery('')
+    try {
+      const history = conversation.filter(item => item.mode === 'gemini' && ['Tú', 'Gemini'].includes(item.role)).slice(-12).map(item => ({ role: item.role === 'Tú' ? 'user' : 'assistant', text: item.text.slice(0, 1000) }))
+      const result = await post(mode === 'gemini' ? '/assistant/gemini' : '/assistant/query', token, { query, ...(mode === 'gemini' ? { includeInventory: shareInventory, history } : {}) })
+      const details = result.products?.map(p => `${p.name}: ${p.stock} ${p.unit}`).join('\n') || result.movements?.map(m => `${costaRicaDate(m.createdAt)} · ${m.type === 'ENTRY' ? 'Entrada' : 'Salida'} · ${m.product.name}: ${m.quantity} ${m.product.unit} · ${m.location.name}`).join('\n')
+      let responseText = [result.message, details].filter(Boolean).join('\n')
+      if (mode === 'gemini') setGeminiStatus('connected')
+      if (result.proposal) { const action = prepareAssistantAction(result.proposal, data, uid()); if (action.error) responseText = action.error; else { setPendingAction(action); responseText = 'Preparé esta operación. Revisa los datos antes de confirmar.' } }
+      setConversation(c => [...c, { role: mode === 'gemini' ? 'Gemini' : 'Asistente local', text: responseText, mode }])
+    } catch (e) { if (mode === 'gemini' && (!e.status || e.status >= 500)) setGeminiStatus(navigator.onLine ? 'unavailable' : 'offline'); setConversation(c => [...c, { role: 'Asistente', text: e.message, mode }]) } finally { setBusy(false) }
+  }
+  async function checkGemini() {
+    setCheckingGemini(true)
+    try {
+      const result = await call('/assistant/gemini/status', token)
+      setGeminiStatus(result.available ? 'connected' : result.reason === 'not_configured' ? 'not_configured' : 'unavailable')
+    } catch {
+      setGeminiStatus(navigator.onLine ? 'unavailable' : 'offline')
+    } finally {
+      setCheckingGemini(false)
+    }
+  }
+  async function confirmAssistantAction() {
+    if (!pendingAction || busy) return
+    setBusy(true)
+    try {
+      await post(pendingAction.path, token, pendingAction.body)
+      setConversation(c => [...c, { role: 'Sistema', text: `${pendingAction.title}: guardado correctamente.`, mode: 'gemini' }])
+      setPendingAction(null)
+      await load()
+    } catch (e) {
+      setConversation(c => [...c, { role: 'Sistema', text: `No se guardó: ${e.message}`, mode: 'gemini' }])
+    } finally {
+      setBusy(false)
+    }
   }
   if (!token) return <Login onLogin={value => { sessionStorage.setItem('rag_token', value); setToken(value) }} />
   const products = data?.products || [], locations = data?.locations.filter(l => l.active) || [], categories = data?.categories || [], suppliers = data?.suppliers || []
@@ -260,7 +313,14 @@ function App() {
       const payload = { requestId: invoiceKey, kind: invoiceKind, customerName: v.customerName, customerIdentification: v.customerIdentification, customerEmail: v.customerEmail, currency: v.currency, saleCondition: v.saleCondition, creditDays: v.creditDays || null, paymentMethod: v.paymentMethod, notes: v.notes, lines, ...(invoiceKind === 'EXTERNAL_RECORDED' ? { externalNumber: v.externalNumber, externalKey: v.externalKey, issuedAt: new Date(v.issuedAt).toISOString() } : {}) }
       await run(async () => { await post('/invoices', token, payload); setInvoiceKey(uid()); setInvoiceLines([uid()]); form.reset() }, 'Registro guardado. No se emitió una factura electrónica.')
     }}><div className="form-grid"><Field label="Tipo"><select value={invoiceKind} onChange={e => setInvoiceKind(e.target.value)}><option value="DRAFT">Borrador interno</option><option value="EXTERNAL_RECORDED">Factura emitida externamente</option></select></Field><p className="invoice-type-help">{invoiceKind === 'DRAFT' ? 'Guarda los datos como un registro interno. Por ahora no se puede editar ni emitir como factura electrónica.' : 'Registra los datos de una factura que ya se emitió en otro sistema. Necesitas su número, clave y fecha.'}</p><Field label="Cliente"><input name="customerName" required /></Field><Field label="Identificación"><input name="customerIdentification" /></Field><Field label="Correo"><input name="customerEmail" type="email" /></Field><Field label="Moneda"><input name="currency" defaultValue="CRC" minLength="3" maxLength="3" required /></Field><Field label="Condición de venta"><input name="saleCondition" placeholder="Contado o crédito" required /></Field><Field label="Días de crédito"><input name="creditDays" type="number" min="0" max="3650" /></Field><Field label="Medio de pago"><input name="paymentMethod" /></Field>{invoiceKind === 'EXTERNAL_RECORDED' && <><Field label="Número de factura"><input name="externalNumber" required /></Field><Field label="Clave"><input name="externalKey" required /></Field><Field label="Fecha y hora de emisión"><input name="issuedAt" type="datetime-local" required /></Field></>}<Field label="Notas"><input name="notes" /></Field></div><p className="muted-note">Introduce el impuesto de cada línea según el comprobante o las reglas que se validen con el cliente. El sistema no determina la tarifa fiscal.</p>{invoiceLines.map((line, index) => <div key={line} className="invoice-line"><h3>Línea {index + 1}</h3><div className="form-grid"><Field label="Código"><input name={`code-${line}`} /></Field><Field label="Producto o servicio"><input name={`description-${line}`} required /></Field><Field label="Presentación"><input name={`unit-${line}`} required /></Field><Field label="Cantidad"><input name={`quantity-${line}`} type="number" step="0.001" min="0.001" required /></Field><Field label="Precio unitario"><input name={`unitPrice-${line}`} type="number" step="0.01" min="0" required /></Field><Field label="Descuento en monto"><input name={`discount-${line}`} type="number" step="0.01" min="0" defaultValue="0" required /></Field><Field label="Impuesto en monto"><input name={`tax-${line}`} type="number" step="0.01" min="0" required /></Field></div>{invoiceLines.length > 1 && <button className="button-secondary section-gap" type="button" onClick={() => setInvoiceLines(current => current.filter(id => id !== line))}>Quitar línea</button>}</div>)}<div className="form-actions"><button className="button-secondary" type="button" onClick={() => setInvoiceLines(current => [...current, uid()])}>Agregar línea</button><Submit>Guardar registro</Submit></div></form></Panel></div></details><div className="section-gap"><Panel title="Facturas registradas">{data.invoices.length ? <Table columns={['Fecha', 'Cliente', 'Tipo', 'Total']}>{data.invoices.map(i => <tr key={i.id}><td>{date(i.issuedAt || i.createdAt)}</td><td>{i.customerName}</td><td>{i.kind === 'DRAFT' ? 'Borrador' : 'Referencia externa'}</td><td>{i.currency} {amount(i.total)}</td></tr>)}</Table> : <Empty />}</Panel></div><p className="muted-note">La emisión electrónica, la edición y la vinculación de salidas siguen pendientes.</p></>
-    if (view === 'assistant') return <><div className="page-heading"><div><h1>Asistente</h1><p>Consulta alertas y movimientos, o haz una pregunta general a Gemini.</p></div></div><Panel title="Tu consulta"><Field label="Tipo de consulta"><select value={mode} onChange={e => setMode(e.target.value)}><option value="local">Inventario local</option><option value="gemini">Gemini · consulta general</option></select></Field>{mode === 'gemini' && <label className="consent"><input type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} /> Acepto enviar la pregunta que escriba a Google. No se envía el inventario automáticamente.</label>}{mode === 'gemini' && <label className="consent"><input type="checkbox" checked={shareInventory} onChange={e => setShareInventory(e.target.checked)} /> Compartir con Google los nombres, códigos, presentaciones, existencias por ubicación y mínimos generales de los productos activos para responder.</label>}<div className="assistant-help section-gap"><p>{mode === 'local' ? 'Consulta alertas, productos y movimientos por fecha. Para buscar un producto, escribe su nombre o código y, si deseas, la ubicación.' : 'Gemini puede responder preguntas generales. Para consultar existencias, activa la opción de compartir inventario.'}</p><div className="suggestions">{(mode === 'local' ? ['Productos con bajo stock', 'Salidas de esta semana', 'Movimientos de noviembre', 'Inventario de [nombre del producto] en Casa'] : ['¿Cómo puedo organizar mi inventario?', '¿Qué productos tienen existencias bajas?']).map(example => <button className="suggestion" type="button" key={example} onClick={() => setChatQuery(example)}>{example}</button>)}</div><p className="muted-note">Selecciona un ejemplo para colocarlo en el cuadro; después presiona Enviar.</p></div><div className="conversation section-gap">{conversation.map((m, i) => <div className={`bubble ${m.role === 'Tú' ? 'user' : 'bot'}`} key={i}><strong>{m.role}: </strong>{m.text}</div>)}</div><form className="chat-form" onSubmit={ask}><input name="query" aria-label="Escribe tu consulta" value={chatQuery} onChange={e => setChatQuery(e.target.value)} placeholder={mode === 'local' ? 'Ej. productos con bajo stock' : 'Escribe una pregunta'} maxLength="500" required /><button className="button-primary" disabled={busy}>Enviar</button></form><p className="muted-note">Gemini necesita conexión y una clave configurada; sus respuestas pueden contener errores.</p></Panel></>
+    if (view === 'assistant') return <><div className="page-heading"><div><h1>Asistente</h1><p>Consulta tu inventario y prepara operaciones conversando.</p></div></div><Panel title="Tu consulta">
+      <Field label="Tipo de consulta"><select value={mode} onChange={e => { const nextMode = e.target.value; setMode(nextMode); setPendingAction(null); if (nextMode === 'gemini') checkGemini() }}><option value="local">Inventario local</option><option value="gemini">Gemini · asistente con internet</option></select></Field>
+      {mode === 'gemini' && <><div className="gemini-connection" role="status"><span className={`gemini-dot ${geminiStatus === 'connected' ? 'is-connected' : ''}`} aria-hidden="true" /><span>{({ unknown: 'Conexión sin comprobar', connected: 'Gemini respondió · conexión comprobada', offline: 'Sin conexión en este dispositivo', unavailable: 'Gemini no disponible en la última prueba', not_configured: 'Falta configurar la clave de Gemini' })[geminiStatus]}</span><button type="button" className="button-secondary" onClick={checkGemini} disabled={checkingGemini}>{checkingGemini ? 'Comprobando…' : 'Comprobar conexión'}</button></div><p className="muted-note">El indicador muestra el resultado de la última comprobación. El servidor también necesita internet.</p><label className="consent"><input type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} /> Acepto enviar mis preguntas y el historial del chat de Gemini a Google.</label><label className="consent"><input type="checkbox" checked={shareInventory} onChange={e => setShareInventory(e.target.checked)} /> Compartir nombres, códigos, presentaciones, existencias por ubicación y mínimos de los productos activos para consultar el inventario.</label></>}
+      <div className="assistant-help section-gap"><p>{mode === 'local' ? 'Consulta alertas, productos y movimientos por fecha.' : 'Pide crear una bodega, categoría, proveedor o producto, o registrar una entrada o salida. Revisa y confirma antes de guardar. Para consultar existencias, activa la opción de compartir inventario.'}</p><div className="suggestions">{(mode === 'local' ? ['Productos con bajo stock', 'Salidas de esta semana', 'Inventario de [nombre del producto] en Casa'] : ['Quiero crear una bodega', 'Quiero registrar una entrada', 'Quiero crear un producto']).map(example => <button className="suggestion" type="button" key={example} onClick={() => setChatQuery(example)}>{example}</button>)}</div><p className="muted-note">Selecciona un ejemplo o escribe tu consulta.</p></div>
+      <div className="conversation section-gap" aria-live="polite">{conversation.map((m, i) => <div className={`bubble ${m.role === 'Tú' ? 'user' : 'bot'}`} key={i}><strong>{m.role}: </strong>{m.text}</div>)}</div>
+      {mode === 'gemini' && pendingAction && <section className="assistant-preview" aria-label="Revisar operación"><h3>{pendingAction.title}</h3><p>Comprueba estos datos. Solo se guardarán si confirmas.</p><ul>{pendingAction.details.map((detail, i) => <li key={i}>{detail}</li>)}</ul><div className="assistant-actions"><button type="button" className="button-primary" disabled={busy} onClick={confirmAssistantAction}>{busy ? 'Guardando…' : 'Confirmar y guardar'}</button><button type="button" className="button-secondary" disabled={busy} onClick={() => setPendingAction(null)}>Cancelar</button></div></section>}
+      <form className="chat-form" onSubmit={ask}><input name="query" aria-label="Escribe tu consulta" value={chatQuery} onChange={e => setChatQuery(e.target.value)} placeholder="Escribe tu consulta" maxLength="500" required /><button className="button-primary" disabled={busy}>{busy ? 'Espera…' : 'Enviar'}</button></form><p className="muted-note">Gemini necesita internet y puede equivocarse. Revisa siempre los datos que propone.</p>
+    </Panel></>
     return null
   }
   const navButton = item => { const Icon = item.icon; return <button key={item.id} type="button" title={menuCollapsed ? item.label : undefined} aria-label={item.label} aria-current={view === item.id ? 'page' : undefined} className={`nav-item ${view === item.id ? 'active' : ''}`} onClick={() => { setView(item.id); setError(''); setMessage('') }}><Icon size={18} aria-hidden="true" /><span className="nav-label">{item.label}</span></button> }
