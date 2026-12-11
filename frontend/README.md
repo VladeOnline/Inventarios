@@ -1,19 +1,22 @@
-# Frontend - Agricola Rancho Grande
+# Frontend de Agrícola Rancho Grande
 
-Proyecto base del frontend para el Incremento 0.
+La interfaz usa React y Vite. Incluye inicio de sesión, inventario por ubicación, movimientos, revisiones de inventario, facturas internas, reportes y el asistente.
 
-## Scripts
+## Desarrollo local
 
-- `npm run dev`: inicia el servidor de desarrollo.
-- `npm run build`: genera la compilacion de produccion.
-- `npm run preview`: sirve la compilacion generada.
-- `npm run lint`: ejecuta Oxlint.
+Desde esta carpeta:
 
-## Alcance actual
+```sh
+npm install
+npm run dev
+```
 
-- React.
-- Vite.
-- Tailwind CSS.
-- Pantalla tecnica inicial.
+El frontend utiliza el backend local en el puerto 3000 mediante el proxy de Vite. La configuración del backend y la base de datos se explica en `../backend/README.md`.
 
-No incluye dashboard definitivo, autenticacion ni modulos de negocio.
+## Comprobaciones
+
+- `npm run build`: compila la aplicación.
+- `npm run lint`: revisa el código con Oxlint.
+- `node --test tests/*.test.js`: ejecuta las pruebas del frontend.
+
+El asistente de Gemini requiere internet y una clave configurada en el backend. Las acciones propuestas por el chat se deben revisar y confirmar antes de guardarse.

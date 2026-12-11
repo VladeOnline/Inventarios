@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "node --watch src/server.js",
     "start": "node src/server.js",
-    "test": "vitest run --globals",
+    "test": "vitest run --globals --exclude \"**/*.test.cjs\" && node --test tests/*.test.cjs",
     "prisma:validate": "prisma validate",
     "test:integration": "node scripts/integration-db.js"
   },
