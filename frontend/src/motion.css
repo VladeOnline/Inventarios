@@ -1,0 +1,39 @@
+/* Tiempos compartidos: mantener rápidos los controles de trabajo diario. */
+:root {
+  --motion-instant: 0ms;
+  --motion-fast: 100ms;
+  --motion-base: 200ms;
+  --motion-slow: 300ms;
+  --motion-enter: cubic-bezier(0, 0, 0.2, 1);
+  --motion-exit: cubic-bezier(0.4, 0, 1, 1);
+  --motion-move: cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* La pantalla aparece una vez al entrar, sin retrasar controles. */
+@keyframes screen-enter {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.page {
+  animation: screen-enter var(--motion-base) var(--motion-enter) both;
+}
+
+/* Cambios de color y foco son inmediatos; solo se anima el desplazamiento. */
+.button-primary, .button-secondary, .hero-action, .dashboard-action {
+  transition: transform var(--motion-fast) var(--motion-move);
+}
+
+/* Estilos heredados para avisos cuando el componente se utilice. */
+.toast {
+  transition: opacity var(--motion-fast) var(--motion-exit), transform var(--motion-fast) var(--motion-exit);
+}
+.toast.show {
+  transition: opacity var(--motion-base) var(--motion-enter), transform var(--motion-base) var(--motion-enter);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page { animation: none; }
+  .button-primary, .button-secondary, .hero-action, .dashboard-action, .toast, .toast.show { transition: none; }
+  .hero-action:hover, .dashboard-action:hover, .button-primary:active:not(:disabled), .button-secondary:active, .hero-action:active { transform: none; }
+}
