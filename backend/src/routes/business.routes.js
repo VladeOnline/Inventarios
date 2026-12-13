@@ -70,7 +70,22 @@ router.use(async (req, res, next) => {
   next();
 });
 router.use('/invoices', require('./invoice.routes'));
+router.use('/transfer', require('./transfer.routes'));
 router.get('/auth/me', (req, res) => res.json(publicUser(req.user)));
+// Una lectura consistente evita guardar productos y ubicaciones de momentos distintos.
+router.get('/offline/snapshot', async (req, res) => {
+  const snapshot = await db.$transaction(async tx => ({
+    products: (await tx.product.findMany({ include: productInclude, orderBy: { name: 'asc' } })).map(withStatus),
+    locations: await tx.location.findMany({ orderBy: { name: 'asc' } }),
+    categories: await tx.category.findMany({ orderBy: { name: 'asc' } }),
+    suppliers: await tx.supplier.findMany({ orderBy: { name: 'asc' } }),
+    counts: await tx.inventoryCount.findMany({ include: { items: true }, orderBy: { id: 'desc' } }),
+    reviews: await tx.inventoryReview.findMany({ orderBy: { id: 'desc' } }),
+    invoices: await tx.invoice.findMany({ include: { lines: true }, orderBy: { id: 'desc' } }),
+    movements: await tx.movement.findMany({ orderBy: { id: 'desc' } }),
+  }), { isolationLevel: 'RepeatableRead' });
+  res.set('Cache-Control', 'no-store').json({ protocol: 1, ownerId: req.user.id, ...snapshot });
+});
 router.post('/auth/change-password', async (req, res) => {
   if (typeof req.body?.currentPassword !== 'string' || !(await verifyPassword(req.body.currentPassword, req.user.passwordHash))) throw fail(401, 'Contrasena actual incorrecta.');
   await db.user.update({ where: { id: req.user.id }, data: { passwordHash: await hashPassword(password(req.body.newPassword)) } });
@@ -147,7 +162,7 @@ router.get('/movements', async (req, res) => {
   res.json(await db.movement.findMany({ where, include: { product: true, location: true, user: { select: { id: true, name: true } } }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take }));
 });
 // Each operation is committed independently. requestId makes retries safe.
-async function registerMovement(body, user) {
+async function registerMovement(body, user, offline = false) {
   const requestId = required(body?.requestId, 'Identificador de solicitud');
   const productId = id(body?.productId);
   const locationId = id(body?.locationId);
@@ -156,8 +171,15 @@ async function registerMovement(body, user) {
   const quantity = amount(body?.quantity, 'Cantidad', 3);
   if (new Prisma.Decimal(quantity).lte(0)) throw fail(400, 'La cantidad debe ser mayor que cero.');
   const note = optional(body?.note, 'Nota', 500);
+  const expected = offline && body?.expectedQuantity != null ? amount(body.expectedQuantity, 'Existencia anterior', 3) : null;
+  let occurredAt = null;
+  if (offline && body?.occurredAt != null) {
+    if (typeof body.occurredAt !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(body.occurredAt)) throw fail(400, 'Fecha de movimiento invalida.');
+    occurredAt = new Date(body.occurredAt);
+    if (Number.isNaN(occurredAt.getTime()) || occurredAt.toISOString() !== body.occurredAt) throw fail(400, 'Fecha de movimiento invalida.');
+  }
   const replay = existing => {
-    if (existing.userId !== user.id || existing.productId !== productId || existing.locationId !== locationId || existing.type !== type || !existing.quantity.equals(quantity) || existing.note !== note) throw fail(409, 'Identificador de solicitud ya utilizado.');
+    if (existing.userId !== user.id || existing.productId !== productId || existing.locationId !== locationId || existing.type !== type || !existing.quantity.equals(quantity) || existing.note !== note || (occurredAt && new Date(existing.createdAt).getTime() !== occurredAt.getTime())) throw fail(409, 'Identificador de solicitud ya utilizado.');
     return { movement: existing, replayed: true };
   };
   const existing = await db.movement.findUnique({ where: { requestId } });
@@ -169,11 +191,15 @@ async function registerMovement(body, user) {
       const product = await tx.product.findUnique({ where: { id: productId }, select: { active: true } });
       if (!product?.active) throw fail(409, 'Producto inexistente o inactivo.');
       await tx.productStock.upsert({ where: { productId_locationId: { productId, locationId } }, create: { productId, locationId, quantity: 0 }, update: {} });
+      if (expected !== null) {
+        const current = await tx.productStock.findUnique({ where: { productId_locationId: { productId, locationId } }, select: { quantity: true } });
+        if (!current.quantity.equals(expected)) throw fail(409, 'La existencia cambió en el servidor. Revisa este movimiento antes de continuar.');
+      }
       const balance = await tx.productStock.updateMany({ where: { productId, locationId, ...(type === 'EXIT' ? { quantity: { gte: quantity } } : {}) }, data: { quantity: type === 'ENTRY' ? { increment: quantity } : { decrement: quantity } } });
       if (!balance.count) throw fail(409, 'Existencias insuficientes en esta ubicacion.');
       const updated = await tx.product.updateMany({ where: { id: productId, active: true }, data: { stock: type === 'ENTRY' ? { increment: quantity } : { decrement: quantity } } });
       if (!updated.count) throw fail(409, 'Producto inexistente o inactivo.');
-      return tx.movement.create({ data: { requestId, productId, locationId, userId: user.id, type, quantity, note } });
+      return tx.movement.create({ data: { requestId, productId, locationId, userId: user.id, type, quantity, note, ...(occurredAt ? { createdAt: occurredAt } : {}) } });
     });
     return { movement, replayed: false };
   } catch (error) {
@@ -191,7 +217,7 @@ router.post('/sync/movements', async (req, res) => {
   const results = [];
   for (const entry of req.body.movements) {
     try {
-      const result = await registerMovement(entry, req.user);
+      const result = await registerMovement(entry, req.user, true);
       results.push({ requestId: entry.requestId, status: result.replayed ? 'already_applied' : 'applied', movement: result.movement });
     } catch (error) {
       if (!error.statusCode || error.statusCode >= 500) throw error;

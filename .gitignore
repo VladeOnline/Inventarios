@@ -12,6 +12,7 @@ Contra de SQL.txt
 dist/
 build/
 coverage/
+frontend/release/
 
 # Logs
 *.log
@@ -23,6 +24,7 @@ pnpm-debug.log*
 
 # Runtime and cache
 .cache/
+.gradle-local/
 .vite/
 
 # Prisma local artifacts
