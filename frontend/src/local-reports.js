@@ -23,6 +23,48 @@ export async function createLocalPdf(local) {
   autoTable(doc, { startY: 38, head: [columns], body: inventoryRows(local).map(row => row.map(safeCell)), styles: { fontSize: 8, overflow: 'linebreak' }, headStyles: { fillColor: [39, 99, 66] }, alternateRowStyles: { fillColor: [242, 247, 243] }, margin: { left: 14, right: 14 } })
   return new Blob([doc.output('arraybuffer')], { type: 'application/pdf' })
 }
+export async function createInvoiceCopyPdf(invoice) {
+  const [{ jsPDF }, { autoTable }] = await Promise.all([import('jspdf'), import('jspdf-autotable')])
+  if (!invoice || !Array.isArray(invoice.lines) || !invoice.lines.length) throw new Error('El registro no tiene líneas para mostrar.')
+  const doc = new jsPDF()
+  doc.setFillColor(23, 76, 55); doc.rect(0, 0, 210, 28, 'F')
+  doc.setTextColor(255, 255, 255); doc.setFontSize(17); doc.text('Agrícola Rancho Grande', 14, 12)
+  doc.setFontSize(10); doc.text('Copia de registro interno', 14, 21)
+  doc.setTextColor(45, 65, 52); doc.setFontSize(9)
+  const lines = [
+    `Referencia interna: ${invoice.id}`,
+    `Fecha: ${new Date(invoice.issuedAt || invoice.createdAt).toLocaleString('es-CR', { timeZone: 'America/Costa_Rica' })}`,
+    `Tipo de registro: ${invoice.kind === 'DRAFT' ? 'Borrador interno' : 'Factura registrada externamente'}`,
+    `Cliente: ${safeCell(invoice.customerName)}`,
+    ...(invoice.customerIdentification ? [`Identificación: ${invoice.customerIdentification}`] : []),
+    ...(invoice.customerEmail ? [`Correo: ${invoice.customerEmail}`] : []),
+    ...(invoice.externalNumber ? [`Número externo: ${invoice.externalNumber}`] : []),
+    ...(invoice.externalKey ? [`Clave externa: ${invoice.externalKey}`] : []),
+    `Condición de venta: ${safeCell(invoice.saleCondition)}`,
+    ...(invoice.creditDays != null ? [`Días de crédito: ${invoice.creditDays}`] : []),
+    ...(invoice.paymentMethod ? [`Medio de pago: ${invoice.paymentMethod}`] : []),
+  ]
+  let y = 35
+  for (const line of lines) {
+    const wrapped = doc.splitTextToSize(line, 182)
+    doc.text(wrapped, 14, y); y += wrapped.length * 5
+  }
+  autoTable(doc, {
+    startY: y + 3,
+    head: [['Producto / servicio', 'Cant.', 'Precio', 'Desc.', 'Imp.', 'Total']],
+    body: invoice.lines.map(line => [safeCell(line.description) + (line.unit ? ` (${line.unit})` : ''), safeCell(line.quantity), safeCell(line.unitPrice), safeCell(line.discount), safeCell(line.tax), safeCell(line.total)]),
+    styles: { fontSize: 8, overflow: 'linebreak' }, headStyles: { fillColor: [39, 99, 66] }, alternateRowStyles: { fillColor: [242, 247, 243] }, margin: { left: 14, right: 14 },
+  })
+  const currency = safeCell(invoice.currency)
+  autoTable(doc, {
+    startY: doc.lastAutoTable.finalY + 4,
+    body: [['Subtotal después de descuento', `${currency} ${invoice.subtotal}`], ['Descuentos incluidos', `${currency} ${invoice.discountTotal}`], ['Impuestos', `${currency} ${invoice.taxTotal}`], ['Total', `${currency} ${invoice.total}`]],
+    theme: 'plain', margin: { left: 105, right: 14 }, styles: { fontSize: 9 }, columnStyles: { 1: { halign: 'right' } },
+  })
+  if (invoice.notes) autoTable(doc, { startY: doc.lastAutoTable.finalY + 3, body: [['Notas', invoice.notes]], theme: 'plain', styles: { fontSize: 9, overflow: 'linebreak' }, margin: { left: 14, right: 14 } })
+  autoTable(doc, { startY: doc.lastAutoTable.finalY + 4, body: [['Copia para control interno. No es un comprobante electrónico emitido por esta aplicación.']], theme: 'plain', styles: { fontSize: 8, textColor: [90, 90, 90] }, margin: { left: 14, right: 14 } })
+  return new Blob([doc.output('arraybuffer')], { type: 'application/pdf' })
+}
 export async function createLocalWorkbook(local) {
   const imported = await import('exceljs')
   const ExcelJS = imported.default || imported

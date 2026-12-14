@@ -4,6 +4,8 @@
 
 `npm run desktop:package` en `frontend` genera un instalador NSIS en `frontend/release`. La instalación usa su propio almacenamiento local, separado del navegador y del MySQL anterior. El instalador es una compilación de prueba sin firma digital; no se ha validado todavía en una instalación limpia ni está listo para entregarse como versión final.
 
+El instalador y el desinstalador utilizan los gráficos de Rancho Grande de `frontend/resources`. La configuración normal de desinstalación conserva los datos de usuario de Windows (`deleteAppDataOnUninstall: false`); esto debe comprobarse en una instalación de prueba antes de entregar. Android elimina su almacenamiento privado al desinstalar la aplicación: conservar siempre una copia ZIP externa.
+
 Para llevar datos desde el sistema anterior, primero hay que iniciar la aplicación web actualizada y el backend actualizado, entrar con la cuenta existente y preparar una copia local completa. Después se descarga el ZIP desde **Pasar datos** y se carga en la aplicación de Windows. El ZIP del backend anterior tiene otro formato. Una copia experimental incompleta con cambios locales no se reemplaza ni se exporta como si fuera completa; requiere migración segura.
 
 ## Android
