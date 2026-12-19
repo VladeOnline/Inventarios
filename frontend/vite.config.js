@@ -12,7 +12,7 @@ function offlineShell() {
       const hash = createHash('sha256')
       for (const name of files.sort()) { hash.update(name); const item = bundle[name]; hash.update(item.type === 'chunk' ? item.code : item.source) }
       const cache = `rag-shell-${hash.digest('hex').slice(0, 16)}`
-      const assets = ['./', './index.html', './favicon.svg', './rag-byagro-logo.jpeg', './login-follaje.png', './sidebar-campo.svg', ...files.map(name => `./${name}`)]
+      const assets = ['./', './index.html', './login-follaje.png', './sidebar-campo.svg', ...files.map(name => `./${name}`)]
       const source = `const CACHE = ${JSON.stringify(cache)};\nconst ASSETS = ${JSON.stringify([...new Set(assets)])};\nself.addEventListener('install', event => event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(ASSETS))));\nself.addEventListener('activate', event => event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key.startsWith('rag-shell-') && key !== CACHE).map(key => caches.delete(key))))));\nself.addEventListener('fetch', event => { const request = event.request; const url = new URL(request.url); if (request.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return; if (request.mode === 'navigate') { event.respondWith(fetch(request).catch(() => caches.match('./index.html'))); return; } event.respondWith(caches.match(request).then(cached => cached || fetch(request))); });\n`
       this.emitFile({ type: 'asset', fileName: 'sw.js', source })
     },

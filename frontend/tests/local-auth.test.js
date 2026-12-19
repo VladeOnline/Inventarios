@@ -5,9 +5,9 @@ import { indexedDB } from 'fake-indexeddb'
 import { rememberLocalAccess, verifyLocalAccess } from '../src/local-auth.js'
 
 test('permite iniciar localmente solo con la contraseña previamente verificada', async () => {
-  const user = { id: 7, email: 'andres@example.test' }
+  const user = { id: 7, email: 'usuario@example.test' }
   await rememberLocalAccess(user, 'correcta-123456', indexedDB, webcrypto)
-  assert.deepEqual(await verifyLocalAccess('ANDRES@example.test', 'correcta-123456', indexedDB, webcrypto), user)
+  assert.deepEqual(await verifyLocalAccess('USUARIO@example.test', 'correcta-123456', indexedDB, webcrypto), user)
   await assert.rejects(verifyLocalAccess(user.email, 'incorrecta', indexedDB, webcrypto), /inválidas/)
   await assert.rejects(verifyLocalAccess('otra@example.test', 'correcta-123456', indexedDB, webcrypto), /no hay acceso/i)
   await rememberLocalAccess(user, 'otra-clave-123456', indexedDB, webcrypto)

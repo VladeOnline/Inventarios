@@ -1,7 +1,5 @@
 const PDFDocument = require('pdfkit');
-const path = require('node:path');
 
-const logo = path.join(__dirname, '../../assets/rag-byagro-logo.jpeg');
 const formatNumber = value => Number(value).toLocaleString('es-CR', { maximumFractionDigits: 3 });
 const formatDate = value => new Intl.DateTimeFormat('es-CR', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Costa_Rica' }).format(value);
 
@@ -31,9 +29,8 @@ async function createInventoryPdf(db, { locationId, lowStock = false } = {}) {
   let y = 0;
   function header() {
     doc.rect(0, 0, doc.page.width, 72).fill('#174C37');
-    doc.image(logo, startX, 10, { fit: [72, 50] });
-    doc.fillColor('#ffffff').font('ReportBold').fontSize(17).text('INVENTARIO', 122, 16, { lineBreak: false });
-    doc.font('Report').fontSize(10).text('Agrícola Rancho Grande', 122, 42, { lineBreak: false });
+    doc.fillColor('#ffffff').font('ReportBold').fontSize(17).text('INVENTARIO', startX, 16, { lineBreak: false });
+    doc.font('Report').fontSize(10).text('Agrícola Rancho Grande', startX, 42, { lineBreak: false });
     doc.fillColor('#385948').fontSize(9).text(`Generado: ${formatDate(generatedAt)} · Hora de Costa Rica`, startX, 84);
     doc.text(`Ubicación: ${selectedLocation ? selectedLocation.name : 'Todas las ubicaciones activas'}   |   ${lowStock ? 'Solo existencias bajas o agotadas' : 'Todos los productos activos'}`, startX, 99, { width: rowWidth, lineBreak: false, ellipsis: true });
     doc.fontSize(8).text('Las alertas se calculan con el total general y el mínimo de cada producto.', startX, 114, { width: rowWidth });

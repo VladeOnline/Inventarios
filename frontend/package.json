@@ -59,6 +59,8 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "Rancho Grande",
       "installerIcon": "resources/rancho.ico",
       "uninstallerIcon": "resources/rancho.ico",
       "installerHeader": "resources/wizard-header.bmp",

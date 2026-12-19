@@ -155,7 +155,7 @@ textarea:focus-visible {
   aspect-ratio: 1;
   content: "";
   pointer-events: none;
-  background-image: url("/rag-byagro-logo.jpeg");
+  background-image: none;
   background-repeat: no-repeat;
   background-position: center;
   background-size: contain;
@@ -739,7 +739,7 @@ input[type="number"]::-webkit-outer-spin-button {
   position: absolute;
   inset: -12%;
   content: "";
-  background-image: url("/rag-byagro-logo.jpeg");
+  background-image: none;
   background-repeat: no-repeat;
   background-position: center;
   background-size: min(760px, 92vw);
